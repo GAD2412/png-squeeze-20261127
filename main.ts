@@ -64,12 +64,14 @@ function buildForms(rgba, width, height) {
     samples: samplesOf(rgba, ct),
     plte: null,
     trns,
-    filters: [0, 1, 2, 4, 'minsum', 'pairs', 'band8', 'band16', 'brute8'],
+    filters: bpp <= 2
+      ? [0, 1, 2, 4, 'minsum', 'pairs', 'band8', 'band16', 'brute8']
+      : [0, 1, 2, 4, 'minsum', 'pairs', 'band8', 'band16'],
   });
   return forms;
 }
 
-const SCREEN_OPTS = { level: 4, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const SCREEN_OPTS = { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
 for (const id of readdirSync(I).sort()) {
   const rawBytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
@@ -82,7 +84,7 @@ for (const id of readdirSync(I).sort()) {
     for (const choice of form.filters) {
       let data;
       if (typeof choice === 'string' && choice.startsWith('band')) {
-        data = bandBruteFilter(form.samples, width, height, form.bpp, Number(choice.slice(4)), 6);
+        data = bandBruteFilter(form.samples, width, height, form.bpp, Number(choice.slice(4)), 5);
       } else if (choice === 'brute8') {
         data = bruteHystFilter(form.samples, width, height, form.bpp, 8);
       } else {
@@ -128,7 +130,7 @@ for (const id of readdirSync(I).sort()) {
   const c = best;
   const chunkOverhead = (c.form.plte ? 12 + c.form.plte.length : 0) + (c.form.trns ? 12 + c.form.trns.length : 0);
   const isLarge = c.data.length > 1500000;
-  const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, 12, isLarge ? 20 : 40);
+  const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, 11, isLarge ? 24 : 40);
   if (optZlib.length + chunkOverhead < best.totalBytes) {
     best = { form: c.form, zlib: optZlib, totalBytes: optZlib.length + chunkOverhead };
   }

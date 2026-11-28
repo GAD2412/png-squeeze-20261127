@@ -525,12 +525,12 @@ static void precompute_matches(int n, int stride, int bpp, int bt_depth) {
       }
     }
 
-    // 2) HC3 (chain of 16 on small, 8 on large)
+    // 2) HC3 (chain of 24 on small, 8 on large)
     uint32_t h3 = hash3(g_in + pos);
     int cur3 = g_head3[h3];
     g_prev3[pos & WINDOW_MASK] = cur3;
     g_head3[h3] = pos;
-    int c3 = n > 1500000 ? 8 : 16;
+    int c3 = n > 1500000 ? 8 : 24;
     while (cur3 >= limit && c3-- > 0) {
       int d = pos - cur3;
       const uint8_t* ref = g_in + cur3;
@@ -728,26 +728,34 @@ static int run_dp_range(int start_pos, int end_pos, int tok_offset) {
       if (l < 3) continue;
       uint32_t dc = g_dist_cost[get_dist_sym(d)];
       int l_end = l;
-      // Relax 3..24 densely, then step by 4 up to l-1 (except 258-byte d=1 streaks), plus always l_end
-      int short_end = (m_end - m_start == 1 && l == MAX_MATCH && d == 1) ? 8 : l;
-      for (int k = max_seen + 1; k <= short_end; ) {
+      // Fast-path for 258-byte d=1 flat streaks: only relax 258 (and 3..4 if needed)
+      if (m_end - m_start == 1 && l == MAX_MATCH && d == 1) {
+        uint32_t c_m = c_here + g_len_cost[MAX_MATCH] + dc;
+        if (c_m < g_dp_cost[pos + MAX_MATCH]) {
+          g_dp_cost[pos + MAX_MATCH] = c_m;
+          g_dp_len[pos + MAX_MATCH] = MAX_MATCH;
+          g_dp_dist[pos + MAX_MATCH] = 1;
+        }
+        continue;
+      }
+      int short_end = (l == MAX_MATCH && d <= 4) ? 16 : (l < 48 ? l : 48);
+      for (int k = max_seen + 1; k <= short_end; k++) {
         uint32_t c_m = c_here + g_len_cost[k] + dc;
         if (c_m < g_dp_cost[pos + k]) {
           g_dp_cost[pos + k] = c_m;
           g_dp_len[pos + k] = (uint16_t)k;
           g_dp_dist[pos + k] = d;
         }
-        k += (k < 12 ? 1 : (k < 32 ? 4 : 16));
       }
       if (short_end > max_seen) max_seen = short_end;
-      {
+      if (l_end > max_seen) {
         uint32_t c_m = c_here + g_len_cost[l_end] + dc;
         if (c_m < g_dp_cost[pos + l_end]) {
           g_dp_cost[pos + l_end] = c_m;
           g_dp_len[pos + l_end] = (uint16_t)l_end;
           g_dp_dist[pos + l_end] = d;
         }
-        if (l_end > max_seen) max_seen = l_end;
+        max_seen = l_end;
       }
     }
   }
@@ -913,8 +921,13 @@ int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
 
   uint8_t ll_len[286];
   uint8_t d_len[30];
-  BitWriter bw;
-  bw_init(&bw, g_out);
+
+  // Collect per-block optimized tokens so we can do an adjacent-block merge pass
+  static uint16_t g_final_val[MAX_INPUT];
+  static uint16_t g_final_dist[MAX_INPUT];
+  int final_splits[MAX_BLOCKS + 1];
+  int final_tok = 0;
+  final_splits[0] = 0;
 
   for (int b = 0; b < n_blocks; b++) {
     int ts = splits[b];
@@ -928,6 +941,7 @@ int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
 
     update_costs_fractional(g_best_tok_val, g_best_tok_dist, ts, te);
     int no_improve = 0;
+    int did_huff = 0;
     for (int it = 0; it < iters; it++) {
       int cnt = run_dp_range(b_start, b_end, 0);
       uint32_t bits = measure_block_bits(g_tok_val, g_tok_dist, 0, cnt, ll_len, d_len);
@@ -942,17 +956,59 @@ int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
         }
       } else {
         no_improve++;
-        if (no_improve >= 2 && it >= 4) break;
+        if (no_improve >= 2 && it >= 4) {
+          if (!did_huff) {
+            did_huff = 1;
+            update_costs_from_lengths(ll_len, d_len);
+            continue;
+          }
+          break;
+        }
       }
-      if (it < iters - 2) update_costs_fractional(g_tok_val, g_tok_dist, 0, cnt);
+      if (it < iters - 2 && !did_huff) update_costs_fractional(g_tok_val, g_tok_dist, 0, cnt);
       else update_costs_from_lengths(ll_len, d_len);
     }
 
     if (use_refined) {
-      write_dynamic_block(&bw, g_blk_val, g_blk_dist, 0, refined_cnt, b == n_blocks - 1);
+      for (int k = 0; k < refined_cnt; k++) {
+        g_final_val[final_tok + k] = g_blk_val[k];
+        g_final_dist[final_tok + k] = g_blk_dist[k];
+      }
+      final_tok += refined_cnt;
     } else {
-      write_dynamic_block(&bw, g_best_tok_val, g_best_tok_dist, ts, te, b == n_blocks - 1);
+      int cnt = te - ts;
+      for (int k = 0; k < cnt; k++) {
+        g_final_val[final_tok + k] = g_best_tok_val[ts + k];
+        g_final_dist[final_tok + k] = g_best_tok_dist[ts + k];
+      }
+      final_tok += cnt;
     }
+    final_splits[b + 1] = final_tok;
+  }
+
+  // Adjacent-block merge pass: merge (b, b+1) if combined block is smaller
+  int nb = n_blocks;
+  int merged = 1;
+  while (merged && nb > 1) {
+    merged = 0;
+    for (int b = 0; b < nb - 1; b++) {
+      int s0 = final_splits[b], s1 = final_splits[b + 1], s2 = final_splits[b + 2];
+      uint32_t b_sep = measure_block_bits(g_final_val, g_final_dist, s0, s1, NULL, NULL) +
+                       measure_block_bits(g_final_val, g_final_dist, s1, s2, NULL, NULL);
+      uint32_t b_comb = measure_block_bits(g_final_val, g_final_dist, s0, s2, NULL, NULL);
+      if (b_comb <= b_sep) {
+        for (int k = b + 1; k < nb; k++) final_splits[k] = final_splits[k + 1];
+        nb--;
+        merged = 1;
+        break;
+      }
+    }
+  }
+
+  BitWriter bw;
+  bw_init(&bw, g_out);
+  for (int b = 0; b < nb; b++) {
+    write_dynamic_block(&bw, g_final_val, g_final_dist, final_splits[b], final_splits[b + 1], b == nb - 1);
   }
   bw_flush(&bw);
   return (int)bw.byte_pos;
