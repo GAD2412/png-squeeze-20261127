@@ -512,3 +512,37 @@ export function bruteHystFilter(samples, width, height, bpp, penalty = 8, ctx = 
   }
   return raw;
 }
+
+export function recombinePlans(plans, width, height, bpp, bandRows = 8) {
+  const stride = width * bpp;
+  const rowBytes = stride + 1;
+  const out = new Uint8Array(height * rowBytes);
+  for (let y0 = 0; y0 < height; y0 += bandRows) {
+    const rows = Math.min(bandRows, height - y0);
+    const at0 = y0 * rowBytes;
+    const end = at0 + rows * rowBytes;
+    const before = out.subarray(Math.max(0, at0 - 24576), at0);
+    let bestPlan = plans[0];
+    let bestLen = Infinity;
+    for (let p = 0; p < plans.length; p++) {
+      // Skip if identical filter bytes to an earlier plan in this band
+      let dup = false;
+      for (let q = 0; q < p; q++) {
+        let same = true;
+        for (let r = 0; r < rows; r++) {
+          if (plans[p][(y0 + r) * rowBytes] !== plans[q][(y0 + r) * rowBytes]) { same = false; break; }
+        }
+        if (same) { dup = true; break; }
+      }
+      if (dup) continue;
+      const seg = plans[p].subarray(at0, end);
+      const len = deflateSync(seg, before.length ? { level: 6, memLevel: 9, dictionary: before } : { level: 6, memLevel: 9 }).length;
+      if (len < bestLen) {
+        bestLen = len;
+        bestPlan = plans[p];
+      }
+    }
+    out.set(bestPlan.subarray(at0, end), at0);
+  }
+  return out;
+}

@@ -10,6 +10,7 @@ import {
   ihdrOf,
   paletteForm,
   pngOf,
+  recombinePlans,
   samplesOf,
   transparentKey,
   wrapZlib,
@@ -68,7 +69,7 @@ function buildForms(rgba, width, height) {
   return forms;
 }
 
-const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const SCREEN_OPTS = { level: 4, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
 for (const id of readdirSync(I).sort()) {
   const rawBytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
@@ -101,10 +102,33 @@ for (const id of readdirSync(I).sort()) {
   candidates.sort((a, b) => a.totalBytes - b.totalBytes);
   let best = candidates[0];
 
-  const c = candidates[0];
+  // Recombine top 3 plans of the winning form (8-row bands)
+  const sameForm = candidates.filter((c) => c.form === best.form).slice(0, 3);
+  if (sameForm.length >= 2 && best.form.colourType !== 3) {
+    const recomb = recombinePlans(
+      sameForm.map((c) => c.data),
+      width,
+      height,
+      best.form.bpp,
+      8
+    );
+    const rz = deflateSync(recomb, SCREEN_OPTS);
+    const chunkOverhead = (best.form.plte ? 12 + best.form.plte.length : 0) + (best.form.trns ? 12 + best.form.trns.length : 0);
+    if (rz.length + chunkOverhead < best.totalBytes) {
+      best = {
+        form: best.form,
+        choice: 'recomb',
+        data: recomb,
+        zlib: new Uint8Array(rz.buffer, rz.byteOffset, rz.length),
+        totalBytes: rz.length + chunkOverhead,
+      };
+    }
+  }
+
+  const c = best;
   const chunkOverhead = (c.form.plte ? 12 + c.form.plte.length : 0) + (c.form.trns ? 12 + c.form.trns.length : 0);
   const isLarge = c.data.length > 1500000;
-  const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, isLarge ? 4 : 6, isLarge ? 16 : 48);
+  const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, 12, isLarge ? 20 : 40);
   if (optZlib.length + chunkOverhead < best.totalBytes) {
     best = { form: c.form, zlib: optZlib, totalBytes: optZlib.length + chunkOverhead };
   }

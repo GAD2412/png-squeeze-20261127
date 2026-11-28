@@ -530,7 +530,7 @@ static void precompute_matches(int n, int stride, int bpp, int bt_depth) {
     int cur3 = g_head3[h3];
     g_prev3[pos & WINDOW_MASK] = cur3;
     g_head3[h3] = pos;
-    int c3 = n > 1500000 ? 8 : 24;
+    int c3 = n > 1500000 ? 8 : 16;
     while (cur3 >= limit && c3-- > 0) {
       int d = pos - cur3;
       const uint8_t* ref = g_in + cur3;
@@ -728,25 +728,26 @@ static int run_dp_range(int start_pos, int end_pos, int tok_offset) {
       if (l < 3) continue;
       uint32_t dc = g_dist_cost[get_dist_sym(d)];
       int l_end = l;
-      // Also relax short sub-lengths 3..min(l, 6) for better lookahead landing
-      int short_end = l < 6 ? l : 6;
-      for (int k = max_seen + 1; k <= short_end; k++) {
+      // Relax 3..24 densely, then step by 4 up to l-1 (except 258-byte d=1 streaks), plus always l_end
+      int short_end = (m_end - m_start == 1 && l == MAX_MATCH && d == 1) ? 8 : l;
+      for (int k = max_seen + 1; k <= short_end; ) {
         uint32_t c_m = c_here + g_len_cost[k] + dc;
         if (c_m < g_dp_cost[pos + k]) {
           g_dp_cost[pos + k] = c_m;
           g_dp_len[pos + k] = (uint16_t)k;
           g_dp_dist[pos + k] = d;
         }
+        k += (k < 12 ? 1 : (k < 32 ? 4 : 16));
       }
       if (short_end > max_seen) max_seen = short_end;
-      if (l_end > max_seen) {
+      {
         uint32_t c_m = c_here + g_len_cost[l_end] + dc;
         if (c_m < g_dp_cost[pos + l_end]) {
           g_dp_cost[pos + l_end] = c_m;
           g_dp_len[pos + l_end] = (uint16_t)l_end;
           g_dp_dist[pos + l_end] = d;
         }
-        max_seen = l_end;
+        if (l_end > max_seen) max_seen = l_end;
       }
     }
   }
@@ -783,15 +784,15 @@ static int run_dp_range(int start_pos, int end_pos, int tok_offset) {
 // ============================================================================
 // Block Splitting + Per-Block Refinement
 // ============================================================================
-#define MAX_BLOCKS 32
+#define MAX_BLOCKS 64
 
 static int split_blocks(const uint16_t* tok_val, const uint16_t* tok_dist, int n_tok, int* splits) {
   int n_blocks = 1;
   splits[0] = 0;
   splits[1] = n_tok;
-  if (n_tok < 768) return 1;
+  if (n_tok < 512) return 1;
 
-  for (int iter = 0; iter < 20 && n_blocks < MAX_BLOCKS; iter++) {
+  for (int iter = 0; iter < 36 && n_blocks < MAX_BLOCKS; iter++) {
     int best_b = -1;
     int best_mid = -1;
     int32_t best_gain = 16;
@@ -839,42 +840,82 @@ static int split_blocks(const uint16_t* tok_val, const uint16_t* tok_dist, int n
   return n_blocks;
 }
 
+static int run_lazy_range(int start_pos, int end_pos) {
+  int n_tok = 0;
+  int pos = start_pos;
+  while (pos < end_pos) {
+    uint32_t m_start = g_pos_off[pos];
+    uint32_t m_end = g_pos_off[pos + 1];
+    if (m_start == m_end) {
+      g_tok_val[n_tok] = g_in[pos];
+      g_tok_dist[n_tok] = 0;
+      g_tok_byte_pos[n_tok] = (uint32_t)pos;
+      n_tok++;
+      pos++;
+      continue;
+    }
+    uint32_t e = g_pool[m_end - 1]; // longest match
+    int l = (int)(e & 0xFF) + 3;
+    uint16_t d = (uint16_t)((e >> 8) + 1);
+    int avail = end_pos - pos;
+    if (l > avail) l = avail;
+    if (l < 3) {
+      g_tok_val[n_tok] = g_in[pos];
+      g_tok_dist[n_tok] = 0;
+      g_tok_byte_pos[n_tok] = (uint32_t)pos;
+      n_tok++;
+      pos++;
+      continue;
+    }
+    // Lazy check at pos + 1
+    if (pos + 1 < end_pos && l < 128) {
+      uint32_t ns = g_pos_off[pos + 1];
+      uint32_t ne = g_pos_off[pos + 2];
+      if (ne > ns) {
+        int nl = (int)(g_pool[ne - 1] & 0xFF) + 3;
+        if (nl > end_pos - (pos + 1)) nl = end_pos - (pos + 1);
+        if (nl >= l + 2) {
+          g_tok_val[n_tok] = g_in[pos];
+          g_tok_dist[n_tok] = 0;
+          g_tok_byte_pos[n_tok] = (uint32_t)pos;
+          n_tok++;
+          pos++;
+          continue;
+        }
+      }
+    }
+    g_tok_val[n_tok] = (uint16_t)l;
+    g_tok_dist[n_tok] = d;
+    g_tok_byte_pos[n_tok] = (uint32_t)pos;
+    n_tok++;
+    pos += l;
+  }
+  g_tok_byte_pos[n_tok] = (uint32_t)end_pos;
+  return n_tok;
+}
+
 int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
   if (len <= 0 || len > MAX_INPUT) return -1;
   init_tables();
   precompute_matches(len, stride, bpp, bt_depth);
-  init_fixed_costs();
 
-  int best_n_tok = 0;
-  uint32_t best_bits = 0xFFFFFFFFu;
-  uint8_t ll_len[286];
-  uint8_t d_len[30];
-
-  for (int it = 0; it < iters; it++) {
-    int n_tok = run_dp_range(0, len, 0);
-    uint32_t bits = measure_block_bits(g_tok_val, g_tok_dist, 0, n_tok, ll_len, d_len);
-    if (bits < best_bits) {
-      best_bits = bits;
-      best_n_tok = n_tok;
-      for (int i = 0; i < n_tok; i++) {
-        g_best_tok_val[i] = g_tok_val[i];
-        g_best_tok_dist[i] = g_tok_dist[i];
-        g_best_tok_byte_pos[i] = g_tok_byte_pos[i];
-      }
-      g_best_tok_byte_pos[n_tok] = (uint32_t)len;
-    }
-    if (it < iters - 2) {
-      update_costs_fractional(g_tok_val, g_tok_dist, 0, n_tok);
-    } else {
-      update_costs_from_lengths(ll_len, d_len);
-    }
+  // Fast lazy pass -> block split -> per-block Zopfli DP
+  int lazy_tok = run_lazy_range(0, len);
+  for (int i = 0; i < lazy_tok; i++) {
+    g_best_tok_val[i] = g_tok_val[i];
+    g_best_tok_dist[i] = g_tok_dist[i];
+    g_best_tok_byte_pos[i] = g_tok_byte_pos[i];
   }
+  g_best_tok_byte_pos[lazy_tok] = (uint32_t)len;
 
   int splits[MAX_BLOCKS + 1];
-  int n_blocks = split_blocks(g_best_tok_val, g_best_tok_dist, best_n_tok, splits);
+  int n_blocks = split_blocks(g_best_tok_val, g_best_tok_dist, lazy_tok, splits);
 
+  uint8_t ll_len[286];
+  uint8_t d_len[30];
   BitWriter bw;
   bw_init(&bw, g_out);
+
   for (int b = 0; b < n_blocks; b++) {
     int ts = splits[b];
     int te = splits[b + 1];
@@ -885,22 +926,26 @@ int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
     int use_refined = 0;
     int refined_cnt = 0;
 
-    if (n_blocks > 1) {
-      update_costs_fractional(g_best_tok_val, g_best_tok_dist, ts, te);
-      for (int it = 0; it < 2; it++) {
-        int cnt = run_dp_range(b_start, b_end, 0);
-        uint32_t bits = measure_block_bits(g_tok_val, g_tok_dist, 0, cnt, ll_len, d_len);
-        if (bits < blk_best_bits) {
-          blk_best_bits = bits;
-          refined_cnt = cnt;
-          use_refined = 1;
-          for (int k = 0; k < cnt; k++) {
-            g_blk_val[k] = g_tok_val[k];
-            g_blk_dist[k] = g_tok_dist[k];
-          }
+    update_costs_fractional(g_best_tok_val, g_best_tok_dist, ts, te);
+    int no_improve = 0;
+    for (int it = 0; it < iters; it++) {
+      int cnt = run_dp_range(b_start, b_end, 0);
+      uint32_t bits = measure_block_bits(g_tok_val, g_tok_dist, 0, cnt, ll_len, d_len);
+      if (bits < blk_best_bits) {
+        blk_best_bits = bits;
+        refined_cnt = cnt;
+        use_refined = 1;
+        no_improve = 0;
+        for (int k = 0; k < cnt; k++) {
+          g_blk_val[k] = g_tok_val[k];
+          g_blk_dist[k] = g_tok_dist[k];
         }
-        update_costs_from_lengths(ll_len, d_len);
+      } else {
+        no_improve++;
+        if (no_improve >= 2 && it >= 4) break;
       }
+      if (it < iters - 2) update_costs_fractional(g_tok_val, g_tok_dist, 0, cnt);
+      else update_costs_from_lengths(ll_len, d_len);
     }
 
     if (use_refined) {
