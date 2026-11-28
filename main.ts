@@ -1,0 +1,118 @@
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { constants, deflateSync } from 'node:zlib';
+import {
+  analyse,
+  bandBruteFilter,
+  decodePng,
+  filterImage,
+  ihdrOf,
+  paletteForm,
+  pngOf,
+  samplesOf,
+  transparentKey,
+  wrapZlib,
+} from './png.mjs';
+
+const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+const wasmBytes = readFileSync(new URL('./deflate.wasm', import.meta.url));
+const { instance } = await WebAssembly.instantiate(wasmBytes);
+const wasm = instance.exports;
+const mem = new Uint8Array(wasm.memory.buffer);
+const inPtr = wasm.get_in_ptr();
+const outPtr = wasm.get_out_ptr();
+
+function wasmDeflate(raw, stride, bpp, iters, maxChain) {
+  mem.set(raw, inPtr);
+  const outLen = wasm.deflate_optimal(raw.length, stride + 1, bpp, iters, maxChain);
+  if (outLen <= 0) throw new Error('wasm deflate_optimal failed');
+  return wrapZlib(mem.subarray(outPtr, outPtr + outLen), raw);
+}
+
+function buildForms(rgba, width, height) {
+  const { opaque, grey, colours } = analyse(rgba);
+  const forms = [];
+  if (colours !== null) {
+    for (const [order, filters] of [
+      ['count', [0]],
+      ['luminance', [0, 'minsum', 'entropy']],
+      ['spatial', [0, 1, 2, 4, 'minsum']],
+    ]) {
+      const p = paletteForm(rgba, width, height, colours, order);
+      forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters });
+    }
+    if (!grey) return forms;
+  }
+  const key = opaque ? null : transparentKey(rgba, grey);
+  let ct;
+  let trns = null;
+  if (grey) {
+    ct = opaque || key !== null ? 0 : 4;
+    if (key !== null) trns = Uint8Array.of(0, key);
+  } else {
+    ct = opaque || key !== null ? 2 : 6;
+    if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
+  }
+  const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
+  forms.push({
+    colourType: ct,
+    bpp,
+    samples: samplesOf(rgba, ct),
+    plte: null,
+    trns,
+    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'band4', 'band8', 'band16', 'band32'],
+  });
+  return forms;
+}
+
+const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+
+for (const id of readdirSync(I).sort()) {
+  const rawBytes = new Uint8Array(readFileSync(join(I, id, 'image.png')));
+  const { width, height, rgba } = decodePng(rawBytes);
+  const forms = buildForms(rgba, width, height);
+
+  const candidates = [];
+  for (const form of forms) {
+    const chunkOverhead = (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
+    for (const choice of form.filters) {
+      const data =
+        typeof choice === 'string' && choice.startsWith('band')
+          ? bandBruteFilter(form.samples, width, height, form.bpp, Number(choice.slice(4)), 6)
+          : filterImage(form.samples, width, height, form.bpp, choice);
+      const z = deflateSync(data, SCREEN_OPTS);
+      candidates.push({
+        form,
+        choice,
+        data,
+        zlib: new Uint8Array(z.buffer, z.byteOffset, z.length),
+        totalBytes: z.length + chunkOverhead,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => a.totalBytes - b.totalBytes);
+  let best = candidates[0];
+
+  const topN = Math.min(2, candidates.length);
+  for (let i = 0; i < topN; i++) {
+    const c = candidates[i];
+    if (i > 0 && c.totalBytes > candidates[0].totalBytes * 1.004) break;
+    const chunkOverhead = (c.form.plte ? 12 + c.form.plte.length : 0) + (c.form.trns ? 12 + c.form.trns.length : 0);
+    const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, 6, 48);
+    if (optZlib.length + chunkOverhead < best.totalBytes) {
+      best = { form: c.form, zlib: optZlib, totalBytes: optZlib.length + chunkOverhead };
+    }
+  }
+
+  const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
+  if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
+  if (best.form.trns !== null) chunks.push(['tRNS', best.form.trns]);
+  chunks.push(['IDAT', best.zlib]);
+  chunks.push(['IEND', new Uint8Array(0)]);
+
+  mkdirSync(join(O, id), { recursive: true });
+  writeFileSync(join(O, id, 'image.png'), pngOf(chunks));
+}
