@@ -4,6 +4,7 @@ import { constants, deflateSync } from 'node:zlib';
 import {
   analyse,
   bandBruteFilter,
+  bruteHystFilter,
   decodePng,
   filterImage,
   ihdrOf,
@@ -37,8 +38,8 @@ function buildForms(rgba, width, height) {
   if (colours !== null) {
     for (const [order, filters] of [
       ['count', [0]],
-      ['luminance', [0, 'minsum', 'entropy']],
-      ['spatial', [0, 1, 2, 4, 'minsum']],
+      ['luminance', [0, 'minsum']],
+      ['spatial', [0, 'minsum']],
     ]) {
       const p = paletteForm(rgba, width, height, colours, order);
       forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters });
@@ -62,7 +63,7 @@ function buildForms(rgba, width, height) {
     samples: samplesOf(rgba, ct),
     plte: null,
     trns,
-    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'band4', 'band8', 'band16', 'band32'],
+    filters: [0, 1, 2, 4, 'minsum', 'pairs', 'band8', 'band16', 'brute8'],
   });
   return forms;
 }
@@ -78,10 +79,14 @@ for (const id of readdirSync(I).sort()) {
   for (const form of forms) {
     const chunkOverhead = (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
     for (const choice of form.filters) {
-      const data =
-        typeof choice === 'string' && choice.startsWith('band')
-          ? bandBruteFilter(form.samples, width, height, form.bpp, Number(choice.slice(4)), 6)
-          : filterImage(form.samples, width, height, form.bpp, choice);
+      let data;
+      if (typeof choice === 'string' && choice.startsWith('band')) {
+        data = bandBruteFilter(form.samples, width, height, form.bpp, Number(choice.slice(4)), 6);
+      } else if (choice === 'brute8') {
+        data = bruteHystFilter(form.samples, width, height, form.bpp, 8);
+      } else {
+        data = filterImage(form.samples, width, height, form.bpp, choice);
+      }
       const z = deflateSync(data, SCREEN_OPTS);
       candidates.push({
         form,
@@ -96,15 +101,12 @@ for (const id of readdirSync(I).sort()) {
   candidates.sort((a, b) => a.totalBytes - b.totalBytes);
   let best = candidates[0];
 
-  const topN = Math.min(2, candidates.length);
-  for (let i = 0; i < topN; i++) {
-    const c = candidates[i];
-    if (i > 0 && c.totalBytes > candidates[0].totalBytes * 1.004) break;
-    const chunkOverhead = (c.form.plte ? 12 + c.form.plte.length : 0) + (c.form.trns ? 12 + c.form.trns.length : 0);
-    const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, 6, 48);
-    if (optZlib.length + chunkOverhead < best.totalBytes) {
-      best = { form: c.form, zlib: optZlib, totalBytes: optZlib.length + chunkOverhead };
-    }
+  const c = candidates[0];
+  const chunkOverhead = (c.form.plte ? 12 + c.form.plte.length : 0) + (c.form.trns ? 12 + c.form.trns.length : 0);
+  const isLarge = c.data.length > 1500000;
+  const optZlib = wasmDeflate(c.data, width * c.form.bpp, c.form.bpp, isLarge ? 4 : 6, isLarge ? 16 : 48);
+  if (optZlib.length + chunkOverhead < best.totalBytes) {
+    best = { form: c.form, zlib: optZlib, totalBytes: optZlib.length + chunkOverhead };
   }
 
   const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];

@@ -481,3 +481,34 @@ export function bandBruteFilter(samples, width, height, bpp, bandRows, level = 6
   }
   return raw;
 }
+
+export function bruteHystFilter(samples, width, height, bpp, penalty = 8, ctx = 24576) {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  const trials = Array.from({ length: 5 }, (_, t) => {
+    const r = new Uint8Array(stride + 1);
+    r[0] = t;
+    return r;
+  });
+  let prevT = 0;
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - ctx), at);
+    let bestT = 0;
+    let bestCost = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trials[t].subarray(1));
+      const opts = before.length ? { level: 4, memLevel: 9, dictionary: before } : { level: 4, memLevel: 9 };
+      const len = deflateSync(trials[t], opts).length + (t === prevT ? 0 : penalty);
+      if (len < bestCost) {
+        bestCost = len;
+        bestT = t;
+      }
+    }
+    raw.set(trials[bestT], at);
+    prevT = bestT;
+  }
+  return raw;
+}

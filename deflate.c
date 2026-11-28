@@ -471,7 +471,7 @@ static void precompute_matches(int n, int stride, int bpp, int bt_depth) {
     g_head4[i] = -1;
   }
 
-  int probes[6];
+  int probes[8];
   int n_probes = 0;
   probes[n_probes++] = 1;
   if (bpp > 1) probes[n_probes++] = bpp;
@@ -480,6 +480,8 @@ static void precompute_matches(int n, int stride, int bpp, int bt_depth) {
     if (stride - bpp >= 1) probes[n_probes++] = stride - bpp;
     if (stride + bpp <= WINDOW_SIZE) probes[n_probes++] = stride + bpp;
     if (2 * stride <= WINDOW_SIZE) probes[n_probes++] = 2 * stride;
+    if (3 * stride <= WINDOW_SIZE) probes[n_probes++] = 3 * stride;
+    if (4 * stride <= WINDOW_SIZE) probes[n_probes++] = 4 * stride;
   }
 
   uint32_t pool_pos = 0;
@@ -491,16 +493,11 @@ static void precompute_matches(int n, int stride, int bpp, int bt_depth) {
     if (avail < MIN_MATCH) continue;
     int max_l = avail < MAX_MATCH ? avail : MAX_MATCH;
 
-    // Fast-path for 258-byte flat streaks (skip BT4 update in middle of long flat run)
+    // Fast-path for 258-byte flat streaks (skip BT4 and HC3 in middle of long flat run)
     if (g_run_len[pos] >= MAX_MATCH && pos > 0 && g_in[pos - 1] == g_in[pos]) {
       if (pool_pos < POOL_CAP) {
         g_pool[pool_pos++] = (uint32_t)(MAX_MATCH - 3); // len=258, dist=1
       }
-      // Keep HC3 updated for short distances
-      uint32_t h3 = hash3(g_in + pos);
-      g_prev3[pos & WINDOW_MASK] = g_head3[h3];
-      g_head3[h3] = pos;
-      // Set BT4 leaf to -1
       g_son[2 * (pos & WINDOW_MASK)] = -1;
       g_son[2 * (pos & WINDOW_MASK) + 1] = -1;
       continue;
@@ -528,12 +525,12 @@ static void precompute_matches(int n, int stride, int bpp, int bt_depth) {
       }
     }
 
-    // 2) HC3 (shallow chain of 16 for close 3-byte matches)
+    // 2) HC3 (chain of 16 on small, 8 on large)
     uint32_t h3 = hash3(g_in + pos);
     int cur3 = g_head3[h3];
     g_prev3[pos & WINDOW_MASK] = cur3;
     g_head3[h3] = pos;
-    int c3 = 16;
+    int c3 = n > 1500000 ? 8 : 24;
     while (cur3 >= limit && c3-- > 0) {
       int d = pos - cur3;
       const uint8_t* ref = g_in + cur3;
@@ -642,6 +639,57 @@ static void init_fixed_costs(void) {
   }
 }
 
+// Fast deterministic log2(x) in 1/256 fixed-point (for x >= 1)
+static uint32_t log2_fp8(uint32_t x) {
+  if (x <= 1) return 0;
+  int msb = 31 - __builtin_clz(x);
+  // Fractional part from next 4 bits: log2(1 + f) ~ f - 0.5*f^2, table of 16 values
+  static const uint8_t frac_lut[16] = {
+    0, 22, 43, 64, 83, 101, 118, 134, 150, 165, 179, 193, 206, 219, 232, 244
+  };
+  uint32_t frac = (msb >= 4) ? ((x >> (msb - 4)) & 15u) : ((x << (4 - msb)) & 15u);
+  return ((uint32_t)msb << 8) + frac_lut[frac];
+}
+
+static void update_costs_fractional(const uint16_t* tok_val, const uint16_t* tok_dist, int start, int end) {
+  uint32_t ll_f[286] = {0};
+  uint32_t d_f[30] = {0};
+  uint32_t ll_tot = 1;
+  uint32_t d_tot = 0;
+  for (int i = start; i < end; i++) {
+    if (tok_dist[i] == 0) {
+      ll_f[tok_val[i]]++;
+      ll_tot++;
+    } else {
+      ll_f[257 + g_len_sym[tok_val[i]]]++;
+      ll_tot++;
+      d_f[get_dist_sym(tok_dist[i])]++;
+      d_tot++;
+    }
+  }
+  ll_f[256] = 1;
+  uint32_t log_ll_tot = log2_fp8((ll_tot << 1) + 286);
+  for (int i = 0; i < 286; i++) {
+    uint32_t num = (ll_f[i] << 1) + 1;
+    uint32_t c = log_ll_tot - log2_fp8(num);
+    if (c > (15u << 8)) c = (15u << 8);
+    if (c < (1u << 8)) c = (1u << 8);
+    g_lit_cost[i] = c;
+  }
+  for (int l = 3; l <= 258; l++) {
+    uint8_t ls = g_len_sym[l];
+    g_len_cost[l] = g_lit_cost[257 + ls] + ((uint32_t)LEN_EXTRA[ls] << 8);
+  }
+  uint32_t log_d_tot = log2_fp8((d_tot << 1) + 30);
+  for (int d = 0; d < 30; d++) {
+    uint32_t num = (d_f[d] << 1) + 1;
+    uint32_t c = log_d_tot - log2_fp8(num);
+    if (c > (15u << 8)) c = (15u << 8);
+    if (c < (1u << 8)) c = (1u << 8);
+    g_dist_cost[d] = c + ((uint32_t)DIST_EXTRA[d] << 8);
+  }
+}
+
 static void update_costs_from_lengths(const uint8_t* ll_len, const uint8_t* d_len) {
   for (int i = 0; i < 286; i++) {
     g_lit_cost[i] = (ll_len[i] > 0 ? (uint32_t)ll_len[i] : 10u) << 8;
@@ -680,8 +728,8 @@ static int run_dp_range(int start_pos, int end_pos, int tok_offset) {
       if (l < 3) continue;
       uint32_t dc = g_dist_cost[get_dist_sym(d)];
       int l_end = l;
-      // Also relax short sub-lengths 3..min(l, 8) for better lookahead landing
-      int short_end = l < 8 ? l : 8;
+      // Also relax short sub-lengths 3..min(l, 6) for better lookahead landing
+      int short_end = l < 6 ? l : 6;
       for (int k = max_seen + 1; k <= short_end; k++) {
         uint32_t c_m = c_here + g_len_cost[k] + dc;
         if (c_m < g_dp_cost[pos + k]) {
@@ -815,7 +863,11 @@ int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
       }
       g_best_tok_byte_pos[n_tok] = (uint32_t)len;
     }
-    update_costs_from_lengths(ll_len, d_len);
+    if (it < iters - 2) {
+      update_costs_fractional(g_tok_val, g_tok_dist, 0, n_tok);
+    } else {
+      update_costs_from_lengths(ll_len, d_len);
+    }
   }
 
   int splits[MAX_BLOCKS + 1];
@@ -834,7 +886,7 @@ int deflate_optimal(int len, int stride, int bpp, int iters, int bt_depth) {
     int refined_cnt = 0;
 
     if (n_blocks > 1) {
-      update_costs_from_lengths(ll_len, d_len);
+      update_costs_fractional(g_best_tok_val, g_best_tok_dist, ts, te);
       for (int it = 0; it < 2; it++) {
         int cnt = run_dp_range(b_start, b_end, 0);
         uint32_t bits = measure_block_bits(g_tok_val, g_tok_dist, 0, cnt, ll_len, d_len);
